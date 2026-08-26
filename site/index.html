@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>管段隔离复通核验</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #123; }
+    form, output { display: grid; gap: .75rem; margin: 1rem 0; padding: 1rem; border: 1px solid #b8cbd5; border-radius: .5rem; }
+    input, select, button { font: inherit; padding: .6rem; }
+    .actions { display: grid; grid-template-columns: repeat(auto-fit,minmax(280px,1fr)); gap: 1rem; }
+    .stage { color: #075985; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>城市供水管段隔离复通核验</h1>
+  <p>输入作业编号读取实时阶段、修订号和阀门清单。发生冲突时请刷新后再核验。</p>
+  <form id="lookup">
+    <label>作业编号 <input id="work-id" required autocomplete="off"></label>
+    <button>读取作业</button>
+  </form>
+  <output id="result" aria-live="polite">尚未读取作业。</output>
+  <div class="actions">
+    <form id="confirmation">
+      <strong>阀门双人核验</strong>
+      <label>操作人 <input name="actor" required></label>
+      <label>阀门编号 <input name="valve" required></label>
+      <label>阶段 <select name="phase"><option>ISOLATION_CLOSE</option><option>RESTORATION_OPEN</option></select></label>
+      <label>观察 <select name="observation"><option>CLOSED</option><option>OPEN</option></select></label>
+      <button>提交观察</button>
+    </form>
+    <form id="measurement">
+      <strong>压力证据</strong>
+      <label>操作人 <input name="actor" required></label>
+      <label>类别 <select name="category"><option>ISOLATION</option><option>RESTORATION</option></select></label>
+      <label>流版本 <input name="stream" type="number" min="0" required></label>
+      <label>仪表编号 <input name="instrument" required></label>
+      <label>压力 kPa <input name="value" type="number" min="0" max="2000000" required></label>
+      <label>测量时间 <input name="measured" type="datetime-local" required></label>
+      <label>锁令牌（复通时） <input name="token"></label>
+      <label>栅栏版本（复通时） <input name="fence" type="number" min="0" value="0"></label>
+      <button>提交测量</button>
+    </form>
+  </div>
+  <script>
+    const form = document.querySelector('#lookup');
+    const result = document.querySelector('#result');
+    let current = null;
+    const currentID = () => document.querySelector('#work-id').value.trim();
+    const requestKey = () => crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+    async function refresh() {
+      const id = encodeURIComponent(currentID());
+      const response = await fetch('/api/works/' + id + '/detail', {headers: {'Accept': 'application/json'}});
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error_code || response.status);
+      current = body;
+      const valves = body.valves.map(v => `${v.valve_id}（关 ${v.close_confirmations}/2，开 ${v.open_confirmations}/2）`).join('、');
+      const streams = body.streams.map(s => `${s.category}: v${s.stream_version}`).join('；');
+      result.innerHTML = `<span class="stage">${body.work.stage}</span> · 修订 ${body.work.revision}<br>阀门：${valves}<br>测量流：${streams}`;
+    }
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      try { await refresh(); } catch (error) { result.textContent = `读取失败：${error.message}。请刷新后重试。`; }
+    });
+    document.querySelector('#confirmation').addEventListener('submit', async (event) => {
+      event.preventDefault(); if (!current) return;
+      const data = new FormData(event.currentTarget);
+      const response = await fetch(`/api/works/${encodeURIComponent(currentID())}/valves/${encodeURIComponent(data.get('valve'))}/confirmations`, {
+        method: 'POST', headers: {'Content-Type':'application/json','X-Actor':data.get('actor'),'If-Match':`"${current.work.revision}"`,'Idempotency-Key':requestKey()},
+        body: JSON.stringify({phase:data.get('phase'),observation:data.get('observation')})
+      });
+      if (!response.ok) { const body=await response.json(); result.textContent=`核验失败：${body.error_code}，请刷新。`; return; }
+      await refresh();
+    });
+    document.querySelector('#measurement').addEventListener('submit', async (event) => {
+      event.preventDefault(); if (!current) return;
+      const data = new FormData(event.currentTarget);
+      const payload = {category:data.get('category'),expected_stream_version:Number(data.get('stream')),instrument_id:data.get('instrument'),value_kpa:Number(data.get('value')),measured_at:new Date(data.get('measured')).toISOString(),lock_token:data.get('token'),fence_version:Number(data.get('fence'))};
+      const response = await fetch(`/api/works/${encodeURIComponent(currentID())}/measurements`, {method:'POST',headers:{'Content-Type':'application/json','X-Actor':data.get('actor'),'If-Match':`"${current.work.revision}"`,'Idempotency-Key':requestKey()},body:JSON.stringify(payload)});
+      if (!response.ok) { const body=await response.json(); result.textContent=`测量失败：${body.error_code}，请刷新。`; return; }
+      await refresh();
+    });
+  </script>
+</body>
+</html>
