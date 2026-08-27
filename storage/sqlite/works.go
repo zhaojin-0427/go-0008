@@ -186,13 +186,24 @@ func (s *Store) StartIsolation(ctx context.Context, id string, change workflow.M
 }
 
 // GetWorkDetail reconstructs all restart-sensitive work state.
+// All four reads run in one read transaction so the aggregate, valve occupations,
+// measurement streams, and acceptance lock share a single WAL snapshot; a
+// concurrent mutation (e.g. StartIsolation) cannot commit between them and
+// yield stage/revision from before the occupation alongside occupied_at from
+// after it.
 func (s *Store) GetWorkDetail(ctx context.Context, id string) (domain.WorkDetail, error) {
-	work, err := s.GetWork(ctx, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.WorkDetail{}, err
+	}
+	defer tx.Rollback()
+
+	work, err := getWorkTx(ctx, tx, id)
 	if err != nil {
 		return domain.WorkDetail{}, err
 	}
 	detail := domain.WorkDetail{Work: work}
-	rows, err := s.db.QueryContext(ctx, `SELECT wv.valve_id,wv.occupied_at,wv.released_at,
+	rows, err := tx.QueryContext(ctx, `SELECT wv.valve_id,wv.occupied_at,wv.released_at,
 		COALESCE(SUM(CASE WHEN vc.phase='ISOLATION_CLOSE' AND vc.counts=1 THEN 1 ELSE 0 END),0),
 		COALESCE(SUM(CASE WHEN vc.phase='RESTORATION_OPEN' AND vc.counts=1 THEN 1 ELSE 0 END),0)
 		FROM work_valves wv LEFT JOIN valve_confirmations vc ON vc.work_id=wv.work_id AND vc.valve_id=wv.valve_id WHERE wv.work_id=? GROUP BY wv.valve_id,wv.occupied_at,wv.released_at ORDER BY wv.valve_id`, id)
@@ -213,7 +224,7 @@ func (s *Store) GetWorkDetail(ctx context.Context, id string) (domain.WorkDetail
 	if err = rows.Close(); err != nil {
 		return detail, err
 	}
-	streamRows, err := s.db.QueryContext(ctx, `SELECT category,stream_version,COALESCE(authoritative_measurement_id,''),authoritative_measured_at FROM measurement_streams WHERE work_id=? ORDER BY category`, id)
+	streamRows, err := tx.QueryContext(ctx, `SELECT category,stream_version,COALESCE(authoritative_measurement_id,''),authoritative_measured_at FROM measurement_streams WHERE work_id=? ORDER BY category`, id)
 	if err != nil {
 		return detail, err
 	}
@@ -236,7 +247,7 @@ func (s *Store) GetWorkDetail(ctx context.Context, id string) (domain.WorkDetail
 	var lock domain.AcceptanceLock
 	var acquired string
 	var finalized sql.NullString
-	err = s.db.QueryRowContext(ctx, `SELECT holder,fence_version,acquired_at,finalized_at FROM acceptance_locks WHERE work_id=?`, id).Scan(&lock.Holder, &lock.FenceVersion, &acquired, &finalized)
+	err = tx.QueryRowContext(ctx, `SELECT holder,fence_version,acquired_at,finalized_at FROM acceptance_locks WHERE work_id=?`, id).Scan(&lock.Holder, &lock.FenceVersion, &acquired, &finalized)
 	if err == nil {
 		lock.WorkID = id
 		lock.AcquiredAt, _ = parseTime(acquired)
@@ -244,6 +255,9 @@ func (s *Store) GetWorkDetail(ctx context.Context, id string) (domain.WorkDetail
 		detail.Lock = &lock
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return detail, fmt.Errorf("load acceptance lock: %w", err)
+	}
+	if err = tx.Commit(); err != nil {
+		return detail, err
 	}
 	return detail, nil
 }
